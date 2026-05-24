@@ -841,6 +841,9 @@ async def get_lead(lead_id: str, current_user: dict = Depends(get_current_user))
 
 @api_router.put("/leads/{lead_id}")
 async def update_lead(lead_id: str, data: dict, current_user: dict = Depends(get_current_user)):
+    # Hardening: reject malformed call_log payload (must be a dict, not string/list)
+    if "call_log" in data and not isinstance(data.get("call_log"), dict):
+        raise HTTPException(status_code=422, detail="call_log must be an object with status/remarks/etc.")
     update_data = {k: v for k, v in data.items() if k not in ["id", "_id", "call_log"]}
     update_data["updated_at"] = datetime.now(timezone.utc).isoformat()
     # P11: re-normalize phone_number_norm whenever phone_number is being updated
@@ -939,7 +942,9 @@ async def get_orders(status: Optional[str] = None, date_filter: Optional[str] = 
         ids = [t['id'] for t in tcs] + [current_user['id']] + [a['id'] for a in asms]
         query['created_by'] = {'$in': ids}
     elif current_user['role'] == 'district_manager':
-        # DM sees only agent-created orders FROM THEIR TEAM (managed_by = self)
+        # DM sees only agent-created orders FROM THEIR TEAM (managed_by = self).
+        # NOTE: Telecaller-created orders are routed through the SM chain (not DM).
+        # This is intentional team-strict scope — agents-only for DM, telecallers-only for SM.
         ags = await db.agents.find({"managed_by": current_user['id']}, {"_id": 0, "id": 1}).to_list(500)
         adms = await db.assistant_district_managers.find({"managed_by": current_user['id']}, {"_id": 0, "id": 1}).to_list(50)
         ids = [a['id'] for a in ags] + [current_user['id']] + [a['id'] for a in adms]
@@ -2659,8 +2664,12 @@ async def get_cash_holders(current_user: dict = Depends(get_current_user)):
 @api_router.post("/finance/assign-cash")
 async def assign_cash(data: dict, current_user: dict = Depends(get_current_user)):
     if current_user['role'] not in ['admin','finance_manager']: raise HTTPException(status_code=403)
-    user_id = data.get("user_id",""); amount = data.get("amount",0); user_name = data.get("user_name","")
-    if amount <= 0: raise HTTPException(status_code=400)
+    user_id = (data.get("user_id") or "").strip()
+    amount = data.get("amount", 0)
+    user_name = (data.get("user_name") or "").strip()
+    # Hardening: reject empty user_id (prevents ghost cash-holder rows)
+    if not user_id: raise HTTPException(status_code=400, detail="user_id is required")
+    if amount <= 0: raise HTTPException(status_code=400, detail="Amount must be positive")
     await db.cash_holders.update_one({"user_id": user_id}, {"$inc": {"amount": amount}, "$set": {"user_name": user_name, "updated_at": datetime.now(timezone.utc).isoformat()}}, upsert=True)
     await record_transaction("debit", "cash_to_employee", amount, f"Cash given to {user_name}", method="cash", created_by=current_user['id'])
     return {"message": f"Rs.{amount} assigned to {user_name}"}
