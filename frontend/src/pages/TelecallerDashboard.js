@@ -18,6 +18,9 @@ import DarkModeToggle from "../components/DarkModeToggle";
 import GlobalSearch from "../components/GlobalSearch";
 import { useConfirm } from "../components/ConfirmDialog";
 import VoiceNoteButton from "../components/VoiceNoteButton";
+import LeadScoreBadge from "../components/LeadScoreBadge";
+import MobileBottomNav from "../components/MobileBottomNav";
+import { PageLoader } from "../components/Skeletons";
 
 const API = "/api";
 const MONTHS = [{v:"1",l:"Jan"},{v:"2",l:"Feb"},{v:"3",l:"Mar"},{v:"4",l:"Apr"},{v:"5",l:"May"},{v:"6",l:"Jun"},{v:"7",l:"Jul"},{v:"8",l:"Aug"},{v:"9",l:"Sep"},{v:"10",l:"Oct"},{v:"11",l:"Nov"},{v:"12",l:"Dec"}];
@@ -259,7 +262,7 @@ export default function TelecallerDashboard() {
   };
 
   const logout = () => { localStorage.clear(); navigate("/login"); };
-  if (loading) return <div className="min-h-screen flex items-center justify-center bg-[#F9F8F6]"><Loader2 className="w-8 h-8 animate-spin text-[#3B5249]" /></div>;
+  if (loading) return <PageLoader label="Loading dashboard…" />;
 
   return (
     <div className="min-h-screen bg-[#F9F8F6]" data-testid="telecaller-dashboard">
@@ -499,6 +502,7 @@ export default function TelecallerDashboard() {
                     {lead.product_interest && lead.product_interest !== "general" && <p className="text-[10px] text-[#A66E4E]">Products: {lead.product_interest}</p>}
                   </div>
                   <div className="flex flex-col items-end gap-1">
+                    <LeadScoreBadge leadId={lead.id} compact />
                     <Badge className={`${STATUS_COLORS[lead.status] || "bg-gray-100"} text-[10px]`}>{lead.status?.replace("_", " ")}</Badge>
                     {isPendingConversion(lead) && <Badge className="bg-[#6B8E6B] text-white text-[9px]">ORDER PENDING</Badge>}
                     {lead.last_order_date && <Badge className="bg-emerald-100 text-emerald-800 text-[10px]">REPEAT CUSTOMER</Badge>}
@@ -620,6 +624,20 @@ export default function TelecallerDashboard() {
           <Button onClick={async()=>{if(!fundForm.amount)return toast.error("Amount required");try{await axios.post(`${API}/fund-requests`,fundForm);toast.success("Sent!");setShowFundRequest(false);} catch(e) { toast.error(e.response?.data?.detail || "Failed"); }}} className="w-full rounded-full bg-[#3B5249] text-white">Submit</Button>
         </div>
       </DialogContent></Dialog>
+
+      {/* Mobile bottom nav (visible on small screens only) */}
+      <MobileBottomNav
+        activeKey={tab}
+        onSelect={setTab}
+        items={[
+          { key: "today", label: "Today", icon: Phone, badge: leads.filter(l=>l.status==="new"||l.next_follow_up_date===today).length },
+          { key: "all", label: "Leads", icon: Users, badge: leads.length },
+          { key: "orders", label: "Orders", icon: TrendingUp, badge: orders.length },
+          { key: "commissions", label: "Earned", icon: IndianRupee },
+          { key: "instructions", label: "Guide", icon: ClipboardList },
+        ]}
+      />
+      <div className="md:hidden h-16" aria-hidden="true" />
     </div>
   );
 }

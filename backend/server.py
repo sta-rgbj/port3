@@ -3,7 +3,7 @@ from pathlib import Path
 ROOT_DIR = Path(__file__).parent
 load_dotenv(ROOT_DIR / '.env')
 
-from fastapi import FastAPI, APIRouter, HTTPException, Depends, UploadFile, File, Request, Response, BackgroundTasks
+from fastapi import FastAPI, APIRouter, HTTPException, Depends, UploadFile, File, Request, Response, BackgroundTasks, WebSocket, WebSocketDisconnect
 from starlette.middleware.cors import CORSMiddleware
 from motor.motor_asyncio import AsyncIOMotorClient
 import os, logging, uuid, json, bcrypt, jwt, requests, smtplib, asyncio, secrets
@@ -843,6 +843,11 @@ async def get_lead(lead_id: str, current_user: dict = Depends(get_current_user))
 async def update_lead(lead_id: str, data: dict, current_user: dict = Depends(get_current_user)):
     update_data = {k: v for k, v in data.items() if k not in ["id", "_id", "call_log"]}
     update_data["updated_at"] = datetime.now(timezone.utc).isoformat()
+    # P11: re-normalize phone_number_norm whenever phone_number is being updated
+    if "phone_number" in data:
+        raw = (data.get("phone_number") or "").strip()
+        digits = "".join(ch for ch in raw if ch.isdigit())
+        update_data["phone_number_norm"] = digits[-10:] if len(digits) >= 10 else digits
     # 15-minute mandatory callback rule for first contact
     if "call_log" in data and data.get("status") not in ["not_interested", "ordered", "delivered"]:
         callback_time = (datetime.now(timezone.utc) + timedelta(minutes=15)).isoformat()
@@ -1288,6 +1293,113 @@ async def mark_paid(cid: str, data: dict, current_user: dict = Depends(get_curre
         await record_transaction("debit", "commission_payout", comm['commission_amount'], f"Commission paid to {comm.get('user_name','')} for {comm.get('order_id','')}", reference_id=cid, method=pay_method, created_by=current_user['id'])
     return {"message": "Paid"}
 
+@api_router.post("/commissions/bulk-pay")
+async def bulk_pay_commissions(data: dict, current_user: dict = Depends(get_current_user)):
+    """B10.3: Pay multiple commissions in a single call. Body: {ids:[...], paid_via, notes}."""
+    if current_user['role'] not in ['admin', 'finance_manager', 'sales_manager', 'district_manager']:
+        raise HTTPException(status_code=403)
+    ids = data.get("ids", []) or []
+    if not ids:
+        raise HTTPException(status_code=400, detail="ids list is required")
+    paid_via = data.get("paid_via", "bank_transfer")
+    notes = data.get("notes", "")
+    pay_method = "cash" if paid_via == "cash" else "bank"
+    now_iso = datetime.now(timezone.utc).isoformat()
+    coms = await db.commissions.find({"id": {"$in": ids}, "status": {"$ne": "paid"}}, {"_id": 0}).to_list(500)
+    if not coms:
+        return {"paid_count": 0, "total_amount": 0, "skipped": len(ids), "message": "No pending commissions in selection"}
+    paid_ids = [c["id"] for c in coms]
+    await db.commissions.update_many(
+        {"id": {"$in": paid_ids}},
+        {"$set": {"status": "paid", "paid_at": now_iso, "paid_via": paid_via, "notes": notes}},
+    )
+    total_amount = round(sum(c.get("commission_amount", 0) or 0 for c in coms), 2)
+    for c in coms:
+        await record_transaction("debit", "commission_payout", c.get("commission_amount", 0),
+                                  f"Bulk commission paid to {c.get('user_name','')} for {c.get('order_id','')}",
+                                  reference_id=c["id"], method=pay_method, created_by=current_user['id'])
+    await log_audit("bulk_pay_commission", "commission", ",".join(paid_ids[:5]), current_user['id'], current_user.get('name',''), f"Bulk paid {len(paid_ids)} commissions totalling Rs.{total_amount}")
+    return {"paid_count": len(paid_ids), "skipped": len(ids) - len(paid_ids), "total_amount": total_amount, "method": pay_method}
+
+@api_router.get("/leads/{lead_id}/score")
+async def lead_score(lead_id: str, current_user: dict = Depends(get_current_user)):
+    """AI-feature: Rule-based lead-conversion likelihood score (0-100) — no LLM required.
+    Inputs: call count, recent call recency, status, follow-ups attended, prior orders."""
+    lead = await db.leads.find_one({"id": lead_id}, {"_id": 0})
+    if not lead: raise HTTPException(status_code=404, detail="Lead not found")
+    score = 30  # baseline
+    reasons = []
+    # Call volume
+    call_logs = lead.get("call_logs", []) or []
+    if len(call_logs) >= 3:
+        score += 15; reasons.append(f"+15 multiple contacts ({len(call_logs)})")
+    elif len(call_logs) >= 1:
+        score += 8; reasons.append("+8 contacted at least once")
+    # Status weighting
+    status = (lead.get("status") or "new").lower()
+    status_weights = {
+        "interested": 25, "callback": 18, "follow_up": 15, "order_created": 35,
+        "ordered": 40, "delivered": 50, "converted": 50,
+        "no_response": -10, "busy": -3, "not_interested": -25,
+    }
+    sw = status_weights.get(status, 0)
+    if sw:
+        score += sw; reasons.append(f"{'+' if sw>0 else ''}{sw} status={status}")
+    # Recency boost — talked within last 7 days
+    last_log = call_logs[-1] if call_logs else None
+    if last_log and last_log.get("logged_at"):
+        try:
+            last_dt = datetime.fromisoformat(last_log["logged_at"].replace("Z","+00:00"))
+            days_since = (datetime.now(timezone.utc) - last_dt).days
+            if days_since <= 1: score += 12; reasons.append("+12 contacted within 24h")
+            elif days_since <= 7: score += 6; reasons.append("+6 contacted within 7 days")
+            elif days_since > 30: score -= 10; reasons.append("-10 stale (>30 days)")
+        except Exception:
+            pass
+    # Prior orders signal (repeat propensity)
+    prior_orders = await db.orders.count_documents({"customer_phone": lead.get("phone_number_norm","") or lead.get("phone_number","")})
+    if prior_orders > 0:
+        score += min(20, prior_orders * 5); reasons.append(f"+{min(20, prior_orders*5)} prior orders ({prior_orders})")
+    score = max(0, min(100, score))
+    band = "hot" if score >= 70 else "warm" if score >= 40 else "cold"
+    return {"lead_id": lead_id, "score": score, "band": band, "reasons": reasons,
+            "call_count": len(call_logs), "status": status, "prior_orders": prior_orders}
+
+@api_router.post("/calls/{lead_id}/summary")
+async def call_summary(lead_id: str, current_user: dict = Depends(get_current_user)):
+    """AI-feature: Auto-summary of all call logs for a lead. Uses LLM when EMERGENT_LLM_KEY
+    is set; otherwise falls back to a deterministic rule-based summary."""
+    lead = await db.leads.find_one({"id": lead_id}, {"_id": 0})
+    if not lead: raise HTTPException(status_code=404, detail="Lead not found")
+    call_logs = lead.get("call_logs", []) or []
+    if not call_logs:
+        return {"summary": "No call history yet for this lead.", "source": "fallback", "call_count": 0}
+    # Try LLM path
+    llm_key = os.environ.get("EMERGENT_LLM_KEY")
+    if llm_key:
+        try:
+            from emergentintegrations.llm.chat import LlmChat, UserMessage
+            session = f"call-summary-{lead_id}"
+            chat = LlmChat(api_key=llm_key, session_id=session,
+                           system_message="You are a CRM assistant. Summarise the call history of this lead in 3-4 short bullet points, focusing on customer intent, objections, and next-best-action.").with_model("gemini", "gemini-2.5-flash")
+            joined = "\n".join([f"[{c.get('logged_at','')}] status={c.get('status','')} remarks={c.get('remarks','')}" for c in call_logs[-20:]])
+            resp = await chat.send_message(UserMessage(text=f"Lead: {lead.get('name','')} | Phone: {lead.get('phone_number','')}\n\nCall logs:\n{joined}"))
+            return {"summary": str(resp), "source": "llm", "call_count": len(call_logs)}
+        except Exception as e:
+            logger.warning(f"LLM call-summary failed for {lead_id}: {e}")
+    # Fallback: deterministic
+    statuses = [c.get("status","") for c in call_logs if c.get("status")]
+    from collections import Counter
+    top_status = Counter(statuses).most_common(1)[0][0] if statuses else "unclear"
+    last_remark = next((c.get("remarks","") for c in reversed(call_logs) if c.get("remarks")), "(no remarks)")
+    lines = [
+        f"• Total calls: {len(call_logs)}",
+        f"• Most common outcome: {top_status}",
+        f"• Last remark: {last_remark[:140]}",
+        f"• Suggested next action: {'Close-the-deal call' if top_status in ('interested','callback') else 'Re-engage with offer' if top_status in ('no_response','busy') else 'Archive' if top_status=='not_interested' else 'Follow up'}",
+    ]
+    return {"summary": "\n".join(lines), "source": "fallback", "call_count": len(call_logs)}
+
 # ==================== USER MANAGEMENT ====================
 @api_router.get("/telecallers/all")
 async def get_all_telecallers(current_user: dict = Depends(get_current_user)):
@@ -1606,16 +1718,40 @@ async def get_content_strategists(current_user: dict = Depends(get_current_user)
     return {"content_strategists": await db.content_strategists.find({}, {"_id": 0, "password_hash": 0}).to_list(100)}
 
 @api_router.get("/all-users")
-async def get_all_users(current_user: dict = Depends(get_current_user)):
+async def get_all_users(
+    skip: int = 0,
+    limit: int = 100,
+    role_filter: str = "",
+    q: str = "",
+    current_user: dict = Depends(get_current_user),
+):
+    """B1.7: Now paginated + filterable by role and free-text name/email query.
+    Returns {users, total, skip, limit} — backwards compatible (clients reading
+    `users` still work; pagination metadata is additive)."""
     if current_user['role'] not in ['admin', 'hr_manager', 'social_media_manager', 'finance_manager', 'district_manager', 'sales_manager']: raise HTTPException(status_code=403)
     all_users = []
-    for coll_name, role in AUTH_COLLECTIONS.items():
-        users = await db[coll_name].find({}, {"_id": 0, "password_hash": 0}).to_list(100)
+    target_collections = AUTH_COLLECTIONS.items()
+    if role_filter:
+        target_collections = [(c, r) for c, r in AUTH_COLLECTIONS.items() if r == role_filter]
+    q_norm = (q or "").strip().lower()
+    for coll_name, role in target_collections:
+        mongo_q = {}
+        if q_norm:
+            mongo_q = {"$or": [
+                {"name": {"$regex": q_norm, "$options": "i"}},
+                {"email": {"$regex": q_norm, "$options": "i"}},
+                {"phone": {"$regex": q_norm, "$options": "i"}},
+            ]}
+        users = await db[coll_name].find(mongo_q, {"_id": 0, "password_hash": 0}).to_list(500)
         for u in users:
             u['role'] = role
             u['collection'] = coll_name
         all_users.extend(users)
-    return {"users": all_users}
+    # Sort newest first, then paginate (single-pass — collections are small enough)
+    all_users.sort(key=lambda u: u.get('created_at', ''), reverse=True)
+    total = len(all_users)
+    paged = all_users[skip: skip + limit] if limit > 0 else all_users
+    return {"users": paged, "total": total, "skip": skip, "limit": limit}
 
 @api_router.get("/hr-team")
 async def get_hr_team(current_user: dict = Depends(get_current_user)):
@@ -2533,10 +2669,17 @@ async def assign_cash(data: dict, current_user: dict = Depends(get_current_user)
 async def return_cash(data: dict, current_user: dict = Depends(get_current_user)):
     if current_user['role'] not in ['admin','finance_manager']: raise HTTPException(status_code=403)
     user_id = data.get("user_id",""); amount = data.get("amount",0); user_name = data.get("user_name","")
-    if amount <= 0: raise HTTPException(status_code=400)
+    if amount <= 0: raise HTTPException(status_code=400, detail="Amount must be positive")
+    # B10.4: validate balance before returning cash — prevents holder going negative
+    holder = await db.cash_holders.find_one({"user_id": user_id}, {"_id": 0, "amount": 1, "user_name": 1})
+    if not holder:
+        raise HTTPException(status_code=404, detail="No cash holder record found for this user")
+    current_balance = holder.get("amount", 0) or 0
+    if amount > current_balance:
+        raise HTTPException(status_code=400, detail=f"Cannot return Rs.{amount}: holder only has Rs.{current_balance}")
     await db.cash_holders.update_one({"user_id": user_id}, {"$inc": {"amount": -amount}, "$set": {"updated_at": datetime.now(timezone.utc).isoformat()}})
     await record_transaction("credit", "cash_from_employee", amount, f"Cash returned by {user_name}", method="cash", created_by=current_user['id'])
-    return {"message": f"Rs.{amount} returned by {user_name}"}
+    return {"message": f"Rs.{amount} returned by {user_name}", "remaining_balance": round(current_balance - amount, 2)}
 
 # ==================== DASHBOARD STATS ====================
 @api_router.get("/dashboard/stats")
@@ -6386,13 +6529,32 @@ async def low_stock(current_user: dict = Depends(get_current_user)):
 @api_router.post("/purchase-orders")
 async def create_po(data: dict, current_user: dict = Depends(get_current_user)):
     if current_user['role'] not in ['admin', 'inventory_manager', 'finance_manager']: raise HTTPException(status_code=403)
+    items = data.get("items", []) or []
+    if not items: raise HTTPException(status_code=400, detail="At least one item is required")
+    # B11.4: validate each item references an existing product + flag items currently below threshold
+    products = {p['id']: p for p in await db.products.find({}, {"_id": 0}).to_list(1000)}
+    enriched_items = []
+    below_threshold_count = 0
+    for item in items:
+        pid = item.get("product_id") or item.get("id") or ""
+        if pid and pid not in products:
+            raise HTTPException(status_code=400, detail=f"Unknown product: {pid}")
+        product = products.get(pid, {})
+        cur_stock = product.get("stock", 0) or 0
+        threshold = product.get("low_stock_threshold", 10) or 10
+        item["below_threshold_at_creation"] = cur_stock <= threshold
+        item["stock_at_creation"] = cur_stock
+        if item["below_threshold_at_creation"]:
+            below_threshold_count += 1
+        enriched_items.append(item)
     po = {"id": f"po-{uuid.uuid4().hex[:8]}", "vendor_id": data.get("vendor_id", ""),
-          "vendor_name": data.get("vendor_name", ""), "items": data.get("items", []),
+          "vendor_name": data.get("vendor_name", ""), "items": enriched_items,
           "total_amount": float(data.get("total_amount", 0)), "status": "pending",
           "expected_date": data.get("expected_date", ""),
+          "low_stock_items": below_threshold_count,
           "created_at": datetime.now(timezone.utc).isoformat(), "created_by": current_user['id']}
     await db.purchase_orders.insert_one(po); po.pop("_id", None)
-    return {"po": po}
+    return {"po": po, "low_stock_items": below_threshold_count}
 
 @api_router.get("/purchase-orders")
 async def get_pos(current_user: dict = Depends(get_current_user)):
@@ -7202,6 +7364,57 @@ async def delete_collab_contact(cid: str, current_user: dict = Depends(get_curre
 
 # Register all routes (must be after every @api_router decorator above)
 app.include_router(api_router)
+
+# ===== WebSocket: Real-time notifications (G — replaces 60s polling) =====
+class _ConnectionManager:
+    def __init__(self):
+        self.active: dict[str, set[WebSocket]] = {}  # user_id -> sockets
+    async def connect(self, user_id: str, ws: WebSocket):
+        await ws.accept()
+        self.active.setdefault(user_id, set()).add(ws)
+    def disconnect(self, user_id: str, ws: WebSocket):
+        if user_id in self.active:
+            self.active[user_id].discard(ws)
+            if not self.active[user_id]:
+                self.active.pop(user_id, None)
+    async def push(self, user_id: str, payload: dict):
+        for ws in list(self.active.get(user_id, set())):
+            try: await ws.send_json(payload)
+            except Exception: self.active[user_id].discard(ws)
+    async def broadcast(self, payload: dict):
+        for sockets in list(self.active.values()):
+            for ws in list(sockets):
+                try: await ws.send_json(payload)
+                except Exception: sockets.discard(ws)
+
+ws_manager = _ConnectionManager()
+
+@app.websocket("/api/ws/notifications")
+async def ws_notifications(websocket: WebSocket, token: str = ""):
+    """Real-time notification channel. Pass JWT as `?token=...` query string.
+    Client receives JSON payloads like {type:'notification', title, body, ts}."""
+    try:
+        payload = jwt.decode(token, JWT_SECRET, algorithms=[JWT_ALGORITHM])
+        user_id = payload.get("user_id") or payload.get("sub")
+    except Exception:
+        await websocket.close(code=4401)
+        return
+    if not user_id:
+        await websocket.close(code=4401); return
+    await ws_manager.connect(user_id, websocket)
+    try:
+        await websocket.send_json({"type": "connected", "ts": datetime.now(timezone.utc).isoformat()})
+        while True:
+            # Keep alive; clients can send pings
+            msg = await websocket.receive_text()
+            if msg == "ping":
+                await websocket.send_json({"type": "pong"})
+    except WebSocketDisconnect:
+        ws_manager.disconnect(user_id, websocket)
+    except Exception:
+        ws_manager.disconnect(user_id, websocket)
+# ===== END WebSocket =====
+
 
 # ============== UPGRADES MODULE (Phase 1-6 enhancements) ==============
 from upgrades import init_upgrades, start_scheduler as _start_upgrades_scheduler

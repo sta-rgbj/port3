@@ -5,6 +5,7 @@ import axios from "axios";
 import UniversalLogin from "@/pages/UniversalLogin";
 import ImpersonationBanner from "@/components/ImpersonationBanner";
 import { ConfirmProvider } from "@/components/ConfirmDialog";
+import { PageLoader } from "@/components/Skeletons";
 
 const TelecallerDashboard = React.lazy(() => import("@/pages/TelecallerDashboard"));
 const ManagerDashboard = React.lazy(() => import("@/pages/ManagerDashboard"));
@@ -21,8 +22,6 @@ const AssistantManagerDashboard = React.lazy(() => import("@/pages/AssistantMana
 const InventoryManagerDashboard = React.lazy(() => import("@/pages/InventoryManagerDashboard"));
 const DigitalMarketingDashboard = React.lazy(() => import("@/pages/DigitalMarketingDashboard"));
 const LiveOpsWall = React.lazy(() => import("@/pages/LiveOpsWall"));
-
-const Loader = () => <div className="min-h-screen flex items-center justify-center bg-[#F9F8F6]"><div className="w-8 h-8 border-2 border-[#3B5249] border-t-transparent rounded-full animate-spin"/></div>;
 
 axios.defaults.baseURL = process.env.REACT_APP_BACKEND_URL;
 axios.interceptors.request.use((config) => {
@@ -60,14 +59,42 @@ function useDarkMode() {
   }, []);
 }
 
+// Top-level Error Boundary — prevents whole-app white-screen on render errors
+class ErrorBoundary extends React.Component {
+  constructor(props) { super(props); this.state = { hasError: false, error: null }; }
+  static getDerivedStateFromError(error) { return { hasError: true, error }; }
+  componentDidCatch(error, info) { console.error("[ErrorBoundary]", error, info); }
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div className="min-h-screen flex items-center justify-center bg-[#F9F8F6] p-6" role="alert">
+          <div className="max-w-md w-full bg-white rounded-2xl border border-[#E5E3DB] p-6 text-center space-y-3" data-testid="error-boundary">
+            <p className="font-heading text-lg font-semibold text-[#2C3531]">Something went wrong</p>
+            <p className="text-sm text-[#59615D]">{this.state.error?.message || "Unexpected error in the app."}</p>
+            <button
+              className="px-4 py-2 rounded-full bg-[#3B5249] text-white text-sm hover:opacity-90"
+              onClick={() => { this.setState({ hasError: false, error: null }); window.location.reload(); }}
+              data-testid="error-boundary-reload"
+            >Reload app</button>
+          </div>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
 function App() {
   useHideBadge();
   useDarkMode();
   return (
+    <ErrorBoundary>
     <BrowserRouter>
       <ConfirmProvider>
+      <a href="#main-content" className="skip-link" data-testid="skip-to-content">Skip to main content</a>
       <ImpersonationBanner />
-      <Suspense fallback={<Loader />}>
+      <main id="main-content">
+      <Suspense fallback={<PageLoader />}>
       <Routes>
         <Route path="/login" element={<UniversalLogin />} />
         <Route path="/live" element={<ProtectedRoute allowedRoles={["admin","sales_manager","district_manager","hr_manager","finance_manager"]}><LiveOpsWall /></ProtectedRoute>} />
@@ -90,10 +117,13 @@ function App() {
         <Route path="*" element={<Navigate to="/login" />} />
       </Routes>
       </Suspense>
-      <Toaster richColors position="top-right" />
+      </main>
+      <Toaster richColors position="top-right" closeButton aria-live="polite" />
       </ConfirmProvider>
     </BrowserRouter>
+    </ErrorBoundary>
   );
 }
 
 export default App;
+

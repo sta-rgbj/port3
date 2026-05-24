@@ -1,0 +1,39 @@
+{
+  "summary": "Iteration 27 backend regression + new-endpoint validation. 32/32 tests passed (14 new + 18 smoke from iteration 1). All new endpoints behave per contract: paginated /api/all-users (envelope + role_filter + q search), bulk-pay (400 empty / 200 skipped), return-cash (404 unknown / 400 overdraft / 200 success with remaining_balance), lead score (0-100 + band), call summary fallback (source=fallback, call_count=0), PUT /api/leads phone re-normalize to last 10 digits, PO validation (400 empty items / 400 unknown product). No regressions in previous 18 smoke tests.",
+  "backend_issues": {
+    "critical": [],
+    "minor": []
+  },
+  "frontend_issues": {
+    "ui_bugs": [],
+    "integration_issues": [],
+    "design_issues": []
+  },
+  "test_report_links": [
+    "/app/backend/tests/test_iteration_27.py",
+    "/app/backend/tests/test_smoke_iteration_1.py",
+    "/app/test_reports/pytest/iteration_27.xml"
+  ],
+  "action_items": [],
+  "critical_code_review_comments": [
+    "/api/all-users sorts in Python after loading every collection — fine at current scale but watch as user count grows (mongo-side aggregation would be cleaner).",
+    "POST /api/calls/{id}/summary catches all LLM exceptions and silently falls back; consider logging more loudly or returning {source:'fallback', warning:...} when LLM was attempted but failed (currently caller can't tell whether key was missing or call errored).",
+    "POST /api/finance/return-cash now blocks negative balance — but POST /api/finance/assign-cash still has no upper-bound or audit on huge amounts; consider mirroring the validation pattern.",
+    "POST /api/purchase-orders validates product existence per-item but does not validate qty > 0; a payload with qty=0 or negative would be accepted.",
+    "GET /api/leads/{id}/score uses lead.phone_number_norm OR phone_number for prior_orders match against orders.customer_phone — if orders store unnormalized phones this could undercount. Confirm consistency or normalize both sides at query time.",
+    "Lead score 'reasons' array uses unicode bullets in some messages but plain '+15' prefixes elsewhere — minor formatting inconsistency."
+  ],
+  "updated_files": [
+    "/app/backend/tests/test_iteration_27.py"
+  ],
+  "success_rate": {
+    "backend": "100% (32/32)",
+    "frontend": "not tested (backend-only per request)"
+  },
+  "test_credentials": "Used seeded creds from /app/memory/test_credentials.md (admin/admin123, finance/fin123, telecaller1/tc123, agent1/agent123, hrmanager/hr123, salesmanager/sm123).",
+  "seed_data_creation": "Created 1 TEST_ScoreLead lead (phone re-normalized during PUT test) and 1 TEST_holder cash-holder row (balance 60 remaining after return). No cleanup performed — low impact.",
+  "retest_needed": false,
+  "main_agent_can_self_test": true,
+  "context_for_next_testing_agent": "test_iteration_27.py is the canonical regression file for this round's new endpoints. Run together with test_smoke_iteration_1.py to cover iter-1 + iter-27 in 5 seconds. BASE_URL helper now reads from /app/frontend/.env when REACT_APP_BACKEND_URL isn't in shell env. WebSocket /api/ws/notifications was NOT exercised (no server push triggers in scope, per review_request). Bulk-pay positive path also not exercised (would require seeding a delivered order + commission); the empty/invalid paths cover the new validation.",
+  "rca of the issue": "N/A — all targeted endpoints behave per spec; no regressions introduced."
+}

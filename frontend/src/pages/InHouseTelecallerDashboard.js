@@ -16,6 +16,7 @@ import RoleGuidelines from "../components/RoleGuidelines";
 import AttendanceCheckIn from "../components/AttendanceCheckIn";
 import NotificationBell from "../components/NotificationBell";
 import DarkModeToggle from "../components/DarkModeToggle";
+import { PageLoader } from "../components/Skeletons";
 
 const API = "/api";
 
@@ -89,7 +90,7 @@ export default function InHouseTelecallerDashboard() {
   };
 
   const logout = () => { localStorage.clear(); navigate("/login"); };
-  if (loading) return <div className="min-h-screen flex items-center justify-center bg-[#F9F8F6]"><Loader2 className="w-8 h-8 animate-spin text-[#3B5249]" /></div>;
+  if (loading) return <PageLoader label="Loading…" />;
 
   const today = new Date().toISOString().slice(0, 10);
   const todayCalls = callLogs.filter(c => c.created_at?.slice(0, 10) === today);

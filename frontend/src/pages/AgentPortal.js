@@ -14,6 +14,8 @@ import RoleGuidelines from "../components/RoleGuidelines";
 import AttendanceCheckIn from "../components/AttendanceCheckIn";
 import NotificationBell from "../components/NotificationBell";
 import DarkModeToggle from "../components/DarkModeToggle";
+import MobileBottomNav from "../components/MobileBottomNav";
+import { PageLoader } from "../components/Skeletons";
 
 const API = "/api";
 
@@ -79,7 +81,7 @@ export default function AgentPortal() {
     try { await axios.put(`${API}/profile/password`, pwForm); toast.success("Changed!"); setPwForm({old_password:"",new_password:""}); setShowProfile(false); } catch (e) { toast.error(e.response?.data?.detail||"Failed"); }
   };
   const logout = () => { localStorage.clear(); navigate("/login"); };
-  if (loading) return <div className="min-h-screen flex items-center justify-center bg-[#F9F8F6]"><Loader2 className="w-8 h-8 animate-spin text-[#3B5249]" /></div>;
+  if (loading) return <PageLoader label="Loading your portal…" />;
 
   const pendingTasks = tasks.filter(t => t.status === "pending");
 
@@ -224,6 +226,23 @@ export default function AgentPortal() {
           </div>
         </div>
       </DialogContent></Dialog>
+
+      {/* Mobile bottom nav (visible on small screens only) */}
+      <MobileBottomNav
+        activeKey="home"
+        onSelect={(k) => {
+          if (k === "order") setShowOrder(true);
+          else if (k === "fund") setShowFundRequest(true);
+          else if (k === "profile") setShowProfile(true);
+        }}
+        items={[
+          { key: "home", label: "Home", icon: MapPin },
+          { key: "order", label: "Order", icon: Plus },
+          { key: "fund", label: "Fund", icon: Wallet },
+          { key: "profile", label: "Profile", icon: User, badge: pendingTasks.length },
+        ]}
+      />
+      <div className="md:hidden h-16" aria-hidden="true" />
     </div>
   );
 }
