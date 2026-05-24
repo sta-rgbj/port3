@@ -1,0 +1,34 @@
+{
+  "summary": "Fresh-clone smoke test of Celesta Glow CRM backend. All 18 backend tests passed (100%). Verified JWT login for 6 roles, login error contracts (401 wrong password, 404 unknown email), 5 role-list endpoints, GET /api/leads, /api/orders, /api/hr/document-templates (9 builtin templates), /api/admin/employees, and POST /api/instructions (with rich response including instruction, tasks_created, notifications_created, email_results, target_users_count).",
+  "backend_issues": {
+    "critical": [],
+    "minor": []
+  },
+  "frontend_issues": {
+    "ui_bugs": [],
+    "integration_issues": [],
+    "design_issues": []
+  },
+  "test_report_links": [
+    "/app/backend/tests/test_smoke_iteration_1.py",
+    "/app/test_reports/pytest/smoke_iteration_1.xml"
+  ],
+  "action_items": [],
+  "critical_code_review_comments": [
+    "List endpoints (/api/telecallers, /api/agents, /api/managers, /api/sales-managers, /api/hr-managers, /api/leads, /api/orders) return a wrapping dict (e.g. {telecallers: [...], total, skip, limit}) rather than a bare array. Original review_request said 'returns 200 array'. The endpoints work correctly and return seeded data, but contract differs from spec. Confirm with main agent whether this wrapping shape is intentional (it likely is, since it provides pagination metadata).",
+    "Login error responses use FastAPI standard {detail: '...'} shape. Wrong password returns 401 with detail containing 'wrong'; unknown email returns 404 with detail containing 'No account'. Matches spec."
+  ],
+  "updated_files": [
+    "/app/backend/tests/test_smoke_iteration_1.py"
+  ],
+  "success_rate": {
+    "backend": "100%",
+    "frontend": "not tested (backend only per request)"
+  },
+  "test_credentials": "Used seeded creds from /app/memory/test_credentials.md (admin/admin123, telecaller1/tc123, agent1/agent123, finance/fin123, hrmanager/hr123, salesmanager/sm123).",
+  "seed_data_creation": "POST /api/instructions created one TEST_smoke instruction (cleanup not performed - low impact).",
+  "retest_needed": false,
+  "main_agent_can_self_test": true,
+  "context_for_next_testing_agent": "Backend list endpoints return paginated dicts (e.g. {telecallers:[...], total, skip, limit}) not bare arrays. Use _extract_list helper pattern. POST /api/instructions accepts {title, description, target_roles:[], priority} and returns rich response. SMTP/Delhivery/LLM not configured - downstream calls degrade gracefully.",
+  "rca of the issue": "N/A - no issues found. Backend is healthy after fresh clone + seed."
+}
