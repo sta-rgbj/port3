@@ -1618,7 +1618,10 @@ async def revenue_anomalies(window_days: int = 14, current_user: dict = Depends(
             by_date[d]["delivered"] += 1
     series = [{"date": d, **by_date[d]} for d in sorted(by_date.keys())]
     if len(series) < 3:
-        return {"anomalies": [], "series": series, "message": "Not enough data for anomaly detection"}
+        return {"anomalies": [], "series": series,
+                "mean_daily_revenue": 0, "stddev": 0, "overall_conversion_pct": 0,
+                "window_days": window_days,
+                "message": "Not enough data for anomaly detection"}
     # Z-score on revenue
     revs = [s["revenue"] for s in series]
     mean = sum(revs) / len(revs)
