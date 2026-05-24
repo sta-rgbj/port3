@@ -134,9 +134,85 @@ api_router = APIRouter(prefix="/api")
 from slowapi import Limiter, _rate_limit_exceeded_handler
 from slowapi.util import get_remote_address
 from slowapi.errors import RateLimitExceeded
-limiter = Limiter(key_func=get_remote_address)
+
+def _rate_limit_key(request: Request):
+    """Per-user rate limit when JWT is present, else fall back to IP.
+    Solves the audit's 'per-user rate limit (currently per-IP, breaks behind ingress)' item."""
+    try:
+        auth = request.headers.get("Authorization", "")
+        if auth.startswith("Bearer "):
+            payload = jwt.decode(auth[7:], JWT_SECRET, algorithms=[JWT_ALGORITHM], options={"verify_exp": False})
+            uid = payload.get("sub")
+            if uid:
+                return f"user:{uid}"
+    except Exception:
+        pass
+    return get_remote_address(request)
+
+limiter = Limiter(key_func=_rate_limit_key)
 app.state.limiter = limiter
 app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
+
+# ===== WebSocket connection manager (defined early so any endpoint can push) =====
+class _ConnectionManager:
+    def __init__(self):
+        self.active: dict = {}  # user_id -> set[WebSocket]
+    async def connect(self, user_id: str, ws):
+        await ws.accept()
+        self.active.setdefault(user_id, set()).add(ws)
+    def disconnect(self, user_id: str, ws):
+        if user_id in self.active:
+            self.active[user_id].discard(ws)
+            if not self.active[user_id]:
+                self.active.pop(user_id, None)
+    async def push(self, user_id: str, payload: dict):
+        for ws in list(self.active.get(user_id, set())):
+            try: await ws.send_json(payload)
+            except Exception: self.active[user_id].discard(ws)
+    async def broadcast(self, payload: dict):
+        for sockets in list(self.active.values()):
+            for ws in list(sockets):
+                try: await ws.send_json(payload)
+                except Exception: sockets.discard(ws)
+    async def push_many(self, user_ids: list, payload: dict):
+        for uid in user_ids:
+            await self.push(uid, payload)
+
+ws_manager = _ConnectionManager()
+
+async def emit_event(user_ids, event_type: str, title: str, body: str = "", **extra):
+    """Helper used across order/commission/finance endpoints to push real-time events.
+    Safe no-op when no clients are connected. Catches all exceptions."""
+    try:
+        payload = {"type": event_type, "title": title, "body": body,
+                   "ts": datetime.now(timezone.utc).isoformat(), **extra}
+        if isinstance(user_ids, str):
+            await ws_manager.push(user_ids, payload)
+        elif isinstance(user_ids, (list, tuple, set)):
+            await ws_manager.push_many(list(user_ids), payload)
+    except Exception as e:
+        logger.debug(f"emit_event failed: {e}")
+
+# ===== Security headers middleware (CSP + X-Frame + Referrer-Policy + X-Content-Type-Options) =====
+@app.middleware("http")
+async def _security_headers(request: Request, call_next):
+    response = await call_next(request)
+    # Content-Security-Policy — relaxed for posthog/Google Fonts already loaded in index.html
+    response.headers.setdefault(
+        "Content-Security-Policy",
+        "default-src 'self'; "
+        "script-src 'self' 'unsafe-inline' 'unsafe-eval' https://assets.emergent.sh https://*.posthog.com https://*.i.posthog.com; "
+        "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
+        "font-src 'self' https://fonts.gstatic.com data:; "
+        "img-src 'self' data: blob: https:; "
+        "connect-src 'self' wss: https: http:; "
+        "frame-ancestors 'none';"
+    )
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    response.headers.setdefault("Permissions-Policy", "geolocation=(self), microphone=(self), camera=(self)")
+    return response
 
 # ==================== OBJECT STORAGE ====================
 def init_storage():
@@ -216,6 +292,14 @@ def verify_password(plain, hashed):
 
 def create_token(user_id, email, role):
     return jwt.encode({"sub": user_id, "email": email, "role": role, "exp": datetime.now(timezone.utc) + timedelta(days=7)}, JWT_SECRET, algorithm=JWT_ALGORITHM)
+
+def create_refresh_token(user_id, email, role):
+    """Long-lived refresh token (30 days). Used to obtain new access tokens without re-login."""
+    return jwt.encode(
+        {"sub": user_id, "email": email, "role": role, "type": "refresh",
+         "exp": datetime.now(timezone.utc) + timedelta(days=30)},
+        JWT_SECRET, algorithm=JWT_ALGORITHM,
+    )
 
 ROLE_COLLECTIONS = {
     "admin": "admins", "sales_manager": "sales_managers", "district_manager": "managers",
@@ -492,14 +576,37 @@ async def login(request: Request, data: dict):
         if user:
             if verify_password(password, user.get("password_hash", "")):
                 token = create_token(user["id"], email, role)
+                refresh = create_refresh_token(user["id"], email, role)
                 ud = {k: v for k, v in user.items() if k != "password_hash"}
                 ud["role"] = role
-                return {"token": token, "user": ud}
+                return {"token": token, "refresh_token": refresh, "user": ud}
             found_user = True
             break
     if found_user:
         raise HTTPException(status_code=401, detail="Password entered is wrong")
     raise HTTPException(status_code=404, detail="No account found with this email")
+
+@api_router.post("/auth/refresh")
+@limiter.limit("30/minute")
+async def refresh_access_token(request: Request, data: dict):
+    """Exchange a valid refresh token for a fresh access token (no password re-entry)."""
+    refresh = data.get("refresh_token", "")
+    if not refresh: raise HTTPException(status_code=400, detail="refresh_token is required")
+    try:
+        payload = jwt.decode(refresh, JWT_SECRET, algorithms=[JWT_ALGORITHM])
+    except jwt.ExpiredSignatureError:
+        raise HTTPException(status_code=401, detail="Refresh token expired — please log in again")
+    except jwt.InvalidTokenError:
+        raise HTTPException(status_code=401, detail="Invalid refresh token")
+    if payload.get("type") != "refresh":
+        raise HTTPException(status_code=401, detail="Not a refresh token")
+    role = payload.get("role"); uid = payload.get("sub"); email = payload.get("email", "")
+    coll = ROLE_COLLECTIONS.get(role)
+    if not coll: raise HTTPException(status_code=401, detail="Invalid role")
+    user = await db[coll].find_one({"id": uid}, {"_id": 0, "password_hash": 0})
+    if not user: raise HTTPException(status_code=401, detail="User no longer exists")
+    token = create_token(uid, email, role)
+    return {"token": token, "expires_in_days": 7}
 
 @api_router.post("/auth/reset-password")
 async def reset_password(data: dict):
@@ -1156,6 +1263,18 @@ async def deliver_order(order_id: str, current_user: dict = Depends(get_current_
         await db.telecallers.update_one({"id": order['created_by']}, {"$inc": {"conversions": 1, "total_sales": order['total_amount']}})
     elif cr == 'agent':
         await db.agents.update_one({"id": order['created_by']}, {"$inc": {"total_sales": order['total_amount']}})
+    # Real-time push to the creator + admins (notify of delivery + commission)
+    try:
+        admins = await db.admins.find({}, {"_id": 0, "id": 1}).to_list(10)
+        await emit_event(
+            [order['created_by']] + [a['id'] for a in admins],
+            "order_delivered",
+            f"Order delivered · Rs.{order['total_amount']:,}",
+            body=f"Order {order_id} marked delivered. Commission Rs.{amt} credited.",
+            order_id=order_id, amount=order['total_amount'], commission=amt,
+        )
+    except Exception as _e:
+        logger.debug(f"WS emit skipped: {_e}")
     # Auto-deduct stock (Phase 2 #15)
     try:
         from phase2 import deduct_stock_for_order
@@ -1324,6 +1443,15 @@ async def bulk_pay_commissions(data: dict, current_user: dict = Depends(get_curr
                                   f"Bulk commission paid to {c.get('user_name','')} for {c.get('order_id','')}",
                                   reference_id=c["id"], method=pay_method, created_by=current_user['id'])
     await log_audit("bulk_pay_commission", "commission", ",".join(paid_ids[:5]), current_user['id'], current_user.get('name',''), f"Bulk paid {len(paid_ids)} commissions totalling Rs.{total_amount}")
+    # Real-time push to each commission recipient
+    try:
+        recipients = list({c.get("user_id") for c in coms if c.get("user_id")})
+        await emit_event(recipients, "commission_paid",
+                          f"Commission paid · Rs.{total_amount:,}",
+                          body=f"You received {len(paid_ids)} commission payment(s).",
+                          method=pay_method, count=len(paid_ids), amount=total_amount)
+    except Exception as _e:
+        logger.debug(f"WS emit (bulk-pay) skipped: {_e}")
     return {"paid_count": len(paid_ids), "skipped": len(ids) - len(paid_ids), "total_amount": total_amount, "method": pay_method}
 
 @api_router.get("/leads/{lead_id}/score")
@@ -1404,6 +1532,119 @@ async def call_summary(lead_id: str, current_user: dict = Depends(get_current_us
         f"• Suggested next action: {'Close-the-deal call' if top_status in ('interested','callback') else 'Re-engage with offer' if top_status in ('no_response','busy') else 'Archive' if top_status=='not_interested' else 'Follow up'}",
     ]
     return {"summary": "\n".join(lines), "source": "fallback", "call_count": len(call_logs)}
+
+@api_router.post("/leads/{lead_id}/reply-suggestions")
+async def reply_suggestions(lead_id: str, data: dict, current_user: dict = Depends(get_current_user)):
+    """AI-feature: Suggest 3 reply messages for a lead based on its status + call history.
+    Tries LLM (Emergent key); falls back to rule-based templates when key absent."""
+    lead = await db.leads.find_one({"id": lead_id}, {"_id": 0})
+    if not lead: raise HTTPException(status_code=404, detail="Lead not found")
+    status = (lead.get("status") or "new").lower()
+    customer_name = lead.get("name") or "customer"
+    last_call = (lead.get("call_logs") or [])[-1] if lead.get("call_logs") else None
+    # Fallback templates (always available)
+    fallback_map = {
+        "interested": [
+            f"Hi {customer_name}, thank you for showing interest in Celesta Glow products! Should I place your order today? We have a special offer for new customers.",
+            f"Hi {customer_name}, just confirming your interest. Would you prefer COD or online payment? I can get your order shipped in 24 hours.",
+            f"Hi {customer_name}, is there a specific product you'd like to know more about? Happy to send you details on WhatsApp.",
+        ],
+        "callback": [
+            f"Hi {customer_name}, this is a follow-up call as promised. Is it a good time to talk now? It only takes 2 minutes.",
+            f"Hi {customer_name}, calling back as discussed. Have you had a chance to think about our offer?",
+            f"Hi {customer_name}, just checking in — were there any questions I could help clarify?",
+        ],
+        "no_response": [
+            f"Hi {customer_name}, we missed you! Tried calling but couldn't connect. When would be a good time to chat?",
+            f"Hi {customer_name}, hope all is well. Could I share a quick update on the product you asked about?",
+            f"Hi {customer_name}, sorry to disturb — just one quick question and I'll let you go.",
+        ],
+        "busy": [
+            f"Hi {customer_name}, I understand you're busy. What time works best for a 2-minute call this week?",
+            f"Hi {customer_name}, no rush — should I message you the details on WhatsApp instead?",
+        ],
+        "not_interested": [
+            f"Hi {customer_name}, totally understand. May I check back in a few months in case anything changes?",
+            f"Hi {customer_name}, thank you for your time. If you ever need beauty/wellness products, we're here.",
+        ],
+    }
+    fallback = fallback_map.get(status, [
+        f"Hi {customer_name}, hope you're doing well! This is from Celesta Glow — do you have a minute to chat about our products?",
+        f"Hi {customer_name}, would you like to know more about our skincare range? I can send a quick overview.",
+        f"Hi {customer_name}, is there anything specific I can help you with today?",
+    ])
+    # Try LLM path
+    llm_key = os.environ.get("EMERGENT_LLM_KEY")
+    if llm_key:
+        try:
+            from emergentintegrations.llm.chat import LlmChat, UserMessage
+            chat = LlmChat(
+                api_key=llm_key,
+                session_id=f"reply-{lead_id}",
+                system_message="You are a CRM sales assistant for Celesta Glow (Indian beauty/wellness brand). Suggest exactly 3 short, warm, professional reply messages a telecaller could send. Output 3 lines, one per suggestion, no numbering."
+            ).with_model("gemini", "gemini-2.5-flash")
+            ctx = f"Customer: {customer_name}\nStatus: {status}\n"
+            if last_call:
+                ctx += f"Last call status: {last_call.get('status','')}\nLast remark: {last_call.get('remarks','')}\n"
+            resp = await chat.send_message(UserMessage(text=ctx + "\nSuggest 3 reply messages."))
+            suggestions = [line.strip().lstrip("-•1234567890. ") for line in str(resp).split("\n") if line.strip()][:3]
+            if len(suggestions) == 3:
+                return {"suggestions": suggestions, "source": "llm"}
+        except Exception as e:
+            logger.warning(f"LLM reply-suggestions failed for {lead_id}: {e}")
+    return {"suggestions": fallback[:3], "source": "fallback"}
+
+@api_router.get("/analytics/anomalies")
+async def revenue_anomalies(window_days: int = 14, current_user: dict = Depends(get_current_user)):
+    """AI-feature: Detect revenue/conversion anomalies using simple statistical methods (Z-score on daily revenue).
+    No LLM required. Returns dates where revenue was outside 2σ of the trailing mean."""
+    if current_user['role'] not in ['admin', 'sales_manager', 'district_manager', 'finance_manager']:
+        raise HTTPException(status_code=403, detail="Insufficient permissions")
+    window_days = max(7, min(window_days, 90))
+    since = (date.today() - timedelta(days=window_days)).isoformat()
+    orders = await db.orders.find(
+        {"created_at": {"$gte": since}, "status": {"$ne": "cancelled"}},
+        {"_id": 0, "created_at": 1, "total_amount": 1, "status": 1},
+    ).to_list(10000)
+    # Group by date
+    by_date: dict = {}
+    for o in orders:
+        d = (o.get("created_at") or "")[:10]
+        if not d: continue
+        by_date.setdefault(d, {"revenue": 0.0, "orders": 0, "delivered": 0})
+        by_date[d]["revenue"] += float(o.get("total_amount", 0) or 0)
+        by_date[d]["orders"] += 1
+        if o.get("status") == "delivered":
+            by_date[d]["delivered"] += 1
+    series = [{"date": d, **by_date[d]} for d in sorted(by_date.keys())]
+    if len(series) < 3:
+        return {"anomalies": [], "series": series, "message": "Not enough data for anomaly detection"}
+    # Z-score on revenue
+    revs = [s["revenue"] for s in series]
+    mean = sum(revs) / len(revs)
+    variance = sum((r - mean) ** 2 for r in revs) / len(revs)
+    stddev = variance ** 0.5
+    anomalies = []
+    if stddev > 0:
+        for s in series:
+            z = (s["revenue"] - mean) / stddev
+            if abs(z) >= 2:
+                anomalies.append({
+                    "date": s["date"], "revenue": round(s["revenue"], 2),
+                    "z_score": round(z, 2),
+                    "direction": "drop" if z < 0 else "spike",
+                    "severity": "high" if abs(z) >= 3 else "medium",
+                })
+    # Conversion-rate anomaly (delivered/orders ratio)
+    overall_conv = round(sum(s["delivered"] for s in series) / max(1, sum(s["orders"] for s in series)) * 100, 2)
+    return {
+        "anomalies": anomalies,
+        "window_days": window_days,
+        "mean_daily_revenue": round(mean, 2),
+        "stddev": round(stddev, 2),
+        "overall_conversion_pct": overall_conv,
+        "series": series[-30:],
+    }
 
 # ==================== USER MANAGEMENT ====================
 @api_router.get("/telecallers/all")
@@ -7374,30 +7615,6 @@ async def delete_collab_contact(cid: str, current_user: dict = Depends(get_curre
 # Register all routes (must be after every @api_router decorator above)
 app.include_router(api_router)
 
-# ===== WebSocket: Real-time notifications (G — replaces 60s polling) =====
-class _ConnectionManager:
-    def __init__(self):
-        self.active: dict[str, set[WebSocket]] = {}  # user_id -> sockets
-    async def connect(self, user_id: str, ws: WebSocket):
-        await ws.accept()
-        self.active.setdefault(user_id, set()).add(ws)
-    def disconnect(self, user_id: str, ws: WebSocket):
-        if user_id in self.active:
-            self.active[user_id].discard(ws)
-            if not self.active[user_id]:
-                self.active.pop(user_id, None)
-    async def push(self, user_id: str, payload: dict):
-        for ws in list(self.active.get(user_id, set())):
-            try: await ws.send_json(payload)
-            except Exception: self.active[user_id].discard(ws)
-    async def broadcast(self, payload: dict):
-        for sockets in list(self.active.values()):
-            for ws in list(sockets):
-                try: await ws.send_json(payload)
-                except Exception: sockets.discard(ws)
-
-ws_manager = _ConnectionManager()
-
 @app.websocket("/api/ws/notifications")
 async def ws_notifications(websocket: WebSocket, token: str = ""):
     """Real-time notification channel. Pass JWT as `?token=...` query string.
@@ -7414,7 +7631,6 @@ async def ws_notifications(websocket: WebSocket, token: str = ""):
     try:
         await websocket.send_json({"type": "connected", "ts": datetime.now(timezone.utc).isoformat()})
         while True:
-            # Keep alive; clients can send pings
             msg = await websocket.receive_text()
             if msg == "ping":
                 await websocket.send_json({"type": "pong"})
@@ -7423,6 +7639,7 @@ async def ws_notifications(websocket: WebSocket, token: str = ""):
     except Exception:
         ws_manager.disconnect(user_id, websocket)
 # ===== END WebSocket =====
+
 
 
 # ============== UPGRADES MODULE (Phase 1-6 enhancements) ==============

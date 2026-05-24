@@ -29,10 +29,50 @@ axios.interceptors.request.use((config) => {
   if (token) config.headers.Authorization = `Bearer ${token}`;
   return config;
 });
-axios.interceptors.response.use(r => r, error => {
-  if (error.response?.status === 401) { localStorage.clear(); window.location.href = "/login"; }
-  return Promise.reject(error);
-});
+
+// Auto-refresh access token on 401 using stored refresh_token. Falls back to logout.
+let _refreshPromise = null;
+async function _doRefresh() {
+  const rt = localStorage.getItem("refresh_token");
+  if (!rt) return null;
+  try {
+    const { data } = await axios.post("/api/auth/refresh", { refresh_token: rt }, {
+      headers: { "X-Skip-Auth-Refresh": "1" },
+    });
+    if (data?.token) {
+      localStorage.setItem("token", data.token);
+      return data.token;
+    }
+  } catch (_) {}
+  return null;
+}
+axios.interceptors.response.use(
+  (r) => r,
+  async (error) => {
+    const original = error.config || {};
+    const status = error.response?.status;
+    const url = original.url || "";
+    // Skip refresh attempts on auth endpoints + already-retried calls
+    const isAuthCall = url.includes("/auth/login") || url.includes("/auth/refresh") || original.headers?.["X-Skip-Auth-Refresh"];
+    if (status === 401 && !isAuthCall && !original._retried) {
+      original._retried = true;
+      _refreshPromise = _refreshPromise || _doRefresh().finally(() => { _refreshPromise = null; });
+      const newToken = await _refreshPromise;
+      if (newToken) {
+        original.headers = original.headers || {};
+        original.headers.Authorization = `Bearer ${newToken}`;
+        return axios(original);
+      }
+      // Refresh failed → logout
+      localStorage.clear();
+      window.location.href = "/login";
+    } else if (status === 401) {
+      localStorage.clear();
+      window.location.href = "/login";
+    }
+    return Promise.reject(error);
+  }
+);
 
 function ProtectedRoute({ children, allowedRoles }) {
   const token = localStorage.getItem("token");

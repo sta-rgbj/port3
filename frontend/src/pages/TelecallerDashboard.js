@@ -1,4 +1,5 @@
 import { useState, useEffect, useCallback } from "react";
+import React from "react";
 import { useNavigate } from "react-router-dom";
 import axios from "axios";
 import { toast } from "sonner";
@@ -20,6 +21,8 @@ import { useConfirm } from "../components/ConfirmDialog";
 import VoiceNoteButton from "../components/VoiceNoteButton";
 import LeadScoreBadge from "../components/LeadScoreBadge";
 import MobileBottomNav from "../components/MobileBottomNav";
+import WhatsAppCTA from "../components/WhatsAppCTA";
+import StatusBadge from "../components/StatusBadge";
 import { PageLoader } from "../components/Skeletons";
 
 const API = "/api";
@@ -137,7 +140,7 @@ export default function TelecallerDashboard() {
     return 5;
   };
 
-  const filteredLeads = leads.filter(l => {
+  const filteredLeads = React.useMemo(() => leads.filter(l => {
     // Hide leads routed to collab and recently-ordered leads from active views
     if (l.status === "routed_to_collab") return false;
     if (isRecentlyOrdered(l)) return false;
@@ -160,7 +163,8 @@ export default function TelecallerDashboard() {
     if (pa !== pb) return pa - pb;
     // Within the same priority, newer leads first (created_at desc)
     return (b.created_at || "").localeCompare(a.created_at || "");
-  });
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }), [leads, statusFilter, dateFilter, searchQuery, tab, today]);
 
   const handleAddLead = async () => {
     if (!leadForm.phone_number) return toast.error("Phone number required");
@@ -503,7 +507,7 @@ export default function TelecallerDashboard() {
                   </div>
                   <div className="flex flex-col items-end gap-1">
                     <LeadScoreBadge leadId={lead.id} compact />
-                    <Badge className={`${STATUS_COLORS[lead.status] || "bg-gray-100"} text-[10px]`}>{lead.status?.replace("_", " ")}</Badge>
+                    <StatusBadge status={lead.status} />
                     {isPendingConversion(lead) && <Badge className="bg-[#6B8E6B] text-white text-[9px]">ORDER PENDING</Badge>}
                     {lead.last_order_date && <Badge className="bg-emerald-100 text-emerald-800 text-[10px]">REPEAT CUSTOMER</Badge>}
                     {lead.next_repeat_order_date && lead.next_repeat_order_date <= today && <Badge className="bg-orange-100 text-orange-800 text-[10px]">REPEAT DUE</Badge>}
@@ -514,6 +518,10 @@ export default function TelecallerDashboard() {
                 {lead.remarks && <p className="text-xs text-[#59615D] mb-2">{lead.remarks}</p>}
                 <div className="flex gap-2 flex-wrap">
                   <a href={`tel:${lead.phone_number}`}><Button size="sm" variant="outline" className="rounded-full text-xs border-[#E5E3DB] h-7" onClick={()=>{setSelectedLead(lead);setCallForm({status:lead.status,customer_remarks:"",customer_name:lead.name && lead.name!=="Unknown"?lead.name:"",enquiry_type:"orders",next_follow_up_date:"",next_follow_up_time:""});setShowCallLog(true);}} data-testid={`log-call-${lead.id}`}><PhoneCall className="w-3 h-3 mr-1"/>Log Call</Button></a>
+                  <WhatsAppCTA
+                    phone={lead.phone_number}
+                    message={`Hi ${lead.name && lead.name!=="Unknown" ? lead.name : ""}, this is from Celesta Glow. ${lead.status === "interested" ? "Just following up — would you like to place your order today?" : "Just checking in — how can we help?"}`}
+                  />
                   {(lead.status === "interested" || lead.status === "ordered") && <Button size="sm" className="rounded-full text-xs bg-[#6B8E6B] text-white h-7" onClick={()=>{setSelectedLead(lead);setOrderForm({customer_name:lead.name && lead.name!=="Unknown"?lead.name:"",customer_phone:lead.phone_number,customer_address:"",customer_city:"",customer_pincode:"",customer_landmark:"",items:[],total_amount:0,payment_type:"cod"});setShowOrder(true);}} data-testid={`create-order-${lead.id}`}><Plus className="w-3 h-3 mr-1"/>Create Order</Button>}
                   <Button size="sm" variant="outline" className="rounded-full text-xs border-red-200 text-red-600 hover:bg-red-50 hover:text-red-700 h-7 w-7 p-0" onClick={async()=>{ const ok = await confirm({title:"Delete this lead?",description:"This lead will be permanently removed and won't reappear.",danger:true,okLabel:"Delete"}); if(!ok) return; try { await axios.delete(`${API}/leads/${lead.id}`); toast.success("Lead deleted"); fetchData(); } catch(e) { toast.error(e.response?.data?.detail || "Failed"); } }} data-testid={`del-lead-${lead.id}`} title="Delete lead"><X className="w-3 h-3"/></Button>
                 </div>
