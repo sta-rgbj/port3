@@ -7,6 +7,33 @@ import ImpersonationBanner from "@/components/ImpersonationBanner";
 import { ConfirmProvider } from "@/components/ConfirmDialog";
 import { PageLoader } from "@/components/Skeletons";
 
+// ===== Proxy-tab isolation (FIX: admin's tab no longer gets overwritten on impersonation) =====
+// When a new tab opens via /login?proxy_token=..., we run in "isolated" mode where ALL
+// localStorage reads/writes are transparently redirected to sessionStorage. This prevents
+// the proxy session from corrupting the admin tab's localStorage (they share the same origin).
+(function setupProxyIsolation() {
+  if (typeof window === "undefined") return;
+  const hasProxyParam = new URLSearchParams(window.location.search).has("proxy_token");
+  const alreadyIsolated = sessionStorage.getItem("__cg_isolated") === "1";
+  if (!hasProxyParam && !alreadyIsolated) return;
+  sessionStorage.setItem("__cg_isolated", "1");
+  // Patch localStorage to delegate to sessionStorage for THIS tab only
+  const proxy = new Proxy(window.localStorage, {
+    get(target, prop) {
+      if (prop === "getItem") return (k) => window.sessionStorage.getItem(k);
+      if (prop === "setItem") return (k, v) => window.sessionStorage.setItem(k, v);
+      if (prop === "removeItem") return (k) => window.sessionStorage.removeItem(k);
+      if (prop === "clear") return () => window.sessionStorage.clear();
+      if (prop === "key") return (i) => window.sessionStorage.key(i);
+      if (prop === "length") return window.sessionStorage.length;
+      const v = target[prop];
+      return typeof v === "function" ? v.bind(target) : v;
+    },
+  });
+  try { Object.defineProperty(window, "localStorage", { value: proxy, configurable: true }); }
+  catch (e) { console.warn("Could not isolate localStorage:", e); }
+})();
+
 const TelecallerDashboard = React.lazy(() => import("@/pages/TelecallerDashboard"));
 const ManagerDashboard = React.lazy(() => import("@/pages/ManagerDashboard"));
 const AgentPortal = React.lazy(() => import("@/pages/AgentPortal"));
