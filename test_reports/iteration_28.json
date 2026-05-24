@@ -1,0 +1,44 @@
+{
+  "summary": "Iteration 28 — Frontend smoke test for Celesta Glow CRM after large UI additions (PWA, ErrorBoundary, skip-link, dark-mode CSS, LeadScoreBadge, MobileBottomNav, WS notifications hook, PageLoader). All 10 requested smoke checks passed with ZERO JavaScript console errors across admin/telecaller/agent dashboards. Backend was already validated 32/32 in iteration_27 and was intentionally skipped per request.",
+  "backend_issues": {"critical": [], "minor": []},
+  "frontend_issues": {
+    "ui_bugs": [],
+    "integration_issues": [],
+    "design_issues": []
+  },
+  "tests_executed": [
+    {"test": "GET /login renders Celesta Glow page with email + password + Sign In", "result": "PASS", "details": "Title='Celesta Glow', email input, password input, submit button all present; 'Celesta' branding visible"},
+    {"test": "Skip-link exists with href=#main-content", "result": "PASS", "details": "data-testid='skip-to-content' present, href='#main-content'"},
+    {"test": "Admin login (admin@celestaglow.com/admin123) redirects to /dashboard", "result": "PASS", "details": "Redirected to /dashboard, 'Admin' text rendered, 0 console errors"},
+    {"test": "Dark-mode toggle adds 'dark' class to <html> and changes body bg", "result": "PASS", "details": "HTML class '' -> 'dark', body bg became rgb(20,26,23)"},
+    {"test": "Telecaller login (telecaller1/tc123) redirects to /telecaller", "result": "PASS", "details": "Redirected to /telecaller at 414x896 mobile viewport"},
+    {"test": "MobileBottomNav present on Telecaller dashboard at mobile viewport", "result": "PASS", "details": "data-testid='mobile-bottom-nav' found; 5 bottom-nav buttons: today, all, orders, commissions, instructions"},
+    {"test": "LeadScoreBadge renders and breakdown opens on click", "result": "PASS", "details": "lead-score-lead-demo-1 rendered; click opens dialog with reasons ('+50 status=delivered')"},
+    {"test": "Agent login (agent1/agent123) redirects to /agent with 4-button bottom-nav", "result": "PASS", "details": "Redirected to /agent; mobile-bottom-nav present with exactly 4 buttons: Home, Order, Fund, Profile"},
+    {"test": "Manifest.json reachable with valid JSON", "result": "PASS", "details": "HTTP 200, parses, short_name='Celesta Glow', valid icons array, start_url=/login"},
+    {"test": "Logout clears localStorage and redirects to /login", "result": "PASS", "details": "Admin/TC/Agent all redirect to /login on logout-btn click. Note: PostHog SDK re-creates its own tracking key (ph_phc_*_posthog) after localStorage.clear() — analytics only, not auth, harmless. Token/user/theme all cleared correctly."},
+    {"test": "No JavaScript console errors across all 4 dashboard loads", "result": "PASS", "details": "0 console errors total across login, admin, telecaller, agent flows including WS notification hook init"}
+  ],
+  "observations": [
+    "WebSocket connection failures are silent / graceful — no console error noise.",
+    "PageLoader / Suspense fallback worked cleanly during route transitions.",
+    "Dark-mode toast and dialog styling propagates correctly through .dark CSS variables.",
+    "PostHog analytics SDK re-creates one localStorage key (`ph_phc_*_posthog`) immediately after `localStorage.clear()` — does not affect auth/security; cleanup just runs after PostHog's re-init.",
+    "Welcome toast briefly overlays top-right area on dashboards — first logout-btn click attempt before the toast auto-dismissed was intercepted by the toast. Retest after 5s toast dismiss worked perfectly. This is a test-side observation, not a production user issue (toast auto-dismisses)."
+  ],
+  "test_report_links": [],
+  "action_items": [],
+  "critical_code_review_comments": [
+    "Telecaller MobileBottomNav uses 5 tabs (today, all, orders, commissions, instructions) instead of the 4 implied for agent — this is correct per code, just noting the difference between TC and Agent nav.",
+    "All inline `logout = () => { localStorage.clear(); navigate('/login'); }` is duplicated across 10+ dashboard files — consider extracting to a useAuth() hook or AuthContext to follow DRY. Currently each page redefines the same 1-liner.",
+    "PostHog re-creates a key after localStorage.clear() — if strict logout cleanup is required, call posthog.reset() before clear()."
+  ],
+  "updated_files": [],
+  "success_rate": {"backend": "N/A (skipped per request)", "frontend": "100% (10/10 smoke checks)"},
+  "test_credentials": "admin@celestaglow.com/admin123, telecaller1@celestaglow.com/tc123, agent1@celestaglow.com/agent123",
+  "seed_data_creation": "None",
+  "retest_needed": false,
+  "main_agent_can_self_test": true,
+  "context_for_next_testing_agent": "Frontend iter-28 smoke is fully green — no fixes required. When testing dashboards, be aware the welcome toast briefly overlays the top-right header (where logout-btn lives) for ~5 seconds after login; either wait for it to auto-dismiss or use elementHandle.click() without force=True with a 5s buffer. PostHog re-creates its own localStorage key after logout clear (analytics, harmless).",
+  "rca of the issue": "N/A — no failing tests."
+}
