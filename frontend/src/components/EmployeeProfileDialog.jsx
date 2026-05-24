@@ -14,7 +14,7 @@
  */
 import { useEffect, useState, useRef } from "react";
 import axios from "axios";
-import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
 import { Loader2, Upload, Download, User, Banknote, CalendarDays, Phone, Mail, BadgeCheck, Hash, Camera, X } from "lucide-react";
 import { toast } from "sonner";
@@ -97,6 +97,9 @@ export default function EmployeeProfileDialog({ open, onOpenChange, employeeId }
       >
         <DialogHeader>
           <DialogTitle className="font-heading">Employee Profile</DialogTitle>
+          <DialogDescription className="sr-only">
+            Complete personal, employment, salary and bank details for the selected employee. Use the upload button to change the photo or the PDF button to download a printable copy.
+          </DialogDescription>
         </DialogHeader>
 
         {loading ? (
