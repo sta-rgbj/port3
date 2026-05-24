@@ -2033,6 +2033,8 @@ def _create_user_factory(coll_name, id_prefix, default_pw, extra_fields=None):
              "emergency_contact": data.get("emergency_contact", ""),
              "dob": data.get("dob", ""),
              "joining_date": data.get("joining_date", ""),
+             # Employee photo (data-URL or absolute URL) — capped at 800KB to stay under Mongo doc limits
+             "profile_image": (data.get("profile_image") or "")[:800_000],
              "created_at": datetime.now(timezone.utc).isoformat()}
         if extra_fields:
             for k,v in extra_fields.items():
@@ -2170,7 +2172,7 @@ async def update_my_asm(asm_id: str, data: dict, current_user: dict = Depends(ge
     if not asm: raise HTTPException(status_code=404)
     if current_user['role']=='sales_manager' and asm.get('managed_by') != current_user['id']:
         raise HTTPException(status_code=403, detail="Not your ASM")
-    upd = {k: v for k, v in data.items() if k in ('name','email','phone','salary','incentive','bank_account_name','bank_account_number','bank_ifsc','bank_name','upi_id','address')}
+    upd = {k: v for k, v in data.items() if k in ('name','email','phone','salary','incentive','bank_account_name','bank_account_number','bank_ifsc','bank_name','upi_id','address','pan_number','aadhaar_number','dob','joining_date','emergency_contact','profile_image')}
     if 'password' in data and data['password']:
         upd['password_hash'] = hash_password(data['password'])
     upd['updated_at'] = datetime.now(timezone.utc).isoformat()
@@ -3515,6 +3517,228 @@ async def get_all_employees(current_user: dict = Depends(get_current_user)):
             u['latest_payroll'] = latest_payroll
             employees.append(u)
     return {"employees": employees}
+
+@api_router.get("/employees/{user_id}/profile")
+async def get_employee_full_profile(user_id: str, current_user: dict = Depends(get_current_user)):
+    """Comprehensive employee profile (Admin + HR Manager + the employee themselves).
+    Returns ALL stored details: personal, bank, identity, employment, payroll history,
+    attendance summary, leave balance, recent commissions, advances and reimbursements."""
+    if current_user['role'] not in ['admin', 'hr_manager'] and current_user['id'] != user_id:
+        raise HTTPException(status_code=403, detail="Forbidden")
+    # Locate user across all role collections
+    user = None
+    role_resolved = None
+    coll_resolved = None
+    for coll_name, role in AUTH_COLLECTIONS.items():
+        u = await db[coll_name].find_one({"id": user_id}, {"_id": 0, "password_hash": 0})
+        if u:
+            user = u; role_resolved = role; coll_resolved = coll_name
+            break
+    if not user:
+        raise HTTPException(status_code=404, detail="Employee not found")
+    user["role"] = role_resolved
+    user["collection"] = coll_resolved
+
+    # Payroll history (last 12 months)
+    payroll_history = await db.payroll.find({"user_id": user_id}, {"_id": 0}).sort("created_at", -1).to_list(12)
+
+    # Attendance summary (current month)
+    today_iso = date.today().isoformat()
+    cur_month = today_iso[:7]
+    attendance_this_month = await db.attendance.count_documents({"user_id": user_id, "date": {"$regex": f"^{cur_month}"}})
+    attendance_total = await db.attendance.count_documents({"user_id": user_id})
+
+    # Leave balance
+    leave_balance = await db.leave_balances.find_one({"user_id": user_id}, {"_id": 0})
+
+    # Last 10 commissions (if any)
+    commissions = await db.commissions.find({"user_id": user_id}, {"_id": 0}).sort("created_at", -1).to_list(10)
+
+    # Advances + reimbursements (cash holder + last expense)
+    cash_holder = await db.cash_holders.find_one({"user_id": user_id}, {"_id": 0})
+    recent_expenses = await db.expenses.find({"created_by": user_id}, {"_id": 0}).sort("created_at", -1).to_list(5)
+
+    # Manager / direct reports
+    manager_info = None
+    if user.get("managed_by"):
+        for cn in ROLE_COLLECTIONS.values():
+            m = await db[cn].find_one({"id": user.get("managed_by")}, {"_id": 0, "name": 1, "id": 1, "email": 1})
+            if m: manager_info = m; break
+
+    return {
+        "user": user,
+        "payroll_history": payroll_history,
+        "attendance_this_month": attendance_this_month,
+        "attendance_total": attendance_total,
+        "leave_balance": leave_balance,
+        "commissions_recent": commissions,
+        "cash_holder": cash_holder,
+        "recent_expenses": recent_expenses,
+        "manager": manager_info,
+    }
+
+@api_router.put("/employees/{user_id}/photo")
+async def update_employee_photo(user_id: str, data: dict, current_user: dict = Depends(get_current_user)):
+    """Update an existing employee's profile photo. Admin/HR/Self only.
+    Body: {profile_image: 'data:image/...;base64,...'} — capped at 800KB."""
+    if current_user['role'] not in ['admin', 'hr_manager'] and current_user['id'] != user_id:
+        raise HTTPException(status_code=403, detail="Forbidden")
+    img = (data.get("profile_image") or "")[:800_000]
+    for coll in ROLE_COLLECTIONS.values():
+        u = await db[coll].find_one({"id": user_id}, {"_id": 0, "id": 1})
+        if u:
+            await db[coll].update_one({"id": user_id}, {"$set": {"profile_image": img, "updated_at": datetime.now(timezone.utc).isoformat()}})
+            return {"message": "Photo updated", "size": len(img)}
+    raise HTTPException(status_code=404, detail="Employee not found")
+
+@api_router.get("/employees/{user_id}/profile/pdf")
+async def download_employee_profile_pdf(user_id: str, current_user: dict = Depends(get_current_user)):
+    """Render a comprehensive employee profile PDF (Admin + HR + self)."""
+    if current_user['role'] not in ['admin', 'hr_manager'] and current_user['id'] != user_id:
+        raise HTTPException(status_code=403, detail="Forbidden")
+    # Resolve user
+    user = None; role_resolved = None
+    for coll_name, role in AUTH_COLLECTIONS.items():
+        u = await db[coll_name].find_one({"id": user_id}, {"_id": 0, "password_hash": 0})
+        if u:
+            user = u; role_resolved = role; break
+    if not user:
+        raise HTTPException(status_code=404, detail="Employee not found")
+    payroll_history = await db.payroll.find({"user_id": user_id}, {"_id": 0}).sort("created_at", -1).to_list(6)
+    leave_balance = await db.leave_balances.find_one({"user_id": user_id}, {"_id": 0}) or {}
+    attendance_this_month = await db.attendance.count_documents({"user_id": user_id, "date": {"$regex": f"^{date.today().isoformat()[:7]}"}})
+
+    # Build PDF
+    from reportlab.lib.pagesizes import A4
+    from reportlab.lib.units import mm
+    from reportlab.pdfgen import canvas
+    from reportlab.lib.utils import ImageReader
+    from io import BytesIO
+    import base64, re
+    buf = BytesIO()
+    c = canvas.Canvas(buf, pagesize=A4)
+    W, H = A4
+    margin = 18 * mm
+    y = H - margin
+
+    # Header bar
+    c.setFillColorRGB(0.23, 0.32, 0.29)  # #3B5249
+    c.rect(0, H - 30 * mm, W, 30 * mm, stroke=0, fill=1)
+    c.setFillColorRGB(0.96, 0.93, 0.82)  # #F4ECD2
+    c.setFont("Helvetica-Bold", 18)
+    c.drawString(margin, H - 14 * mm, "Celesta Glow CRM")
+    c.setFont("Helvetica", 10)
+    c.drawString(margin, H - 22 * mm, "Employee Profile Sheet")
+    c.drawRightString(W - margin, H - 22 * mm, f"Generated: {datetime.now(timezone.utc).strftime('%d %b %Y, %H:%M UTC')}")
+
+    y = H - 38 * mm
+    # Profile photo (if present)
+    photo = user.get("profile_image") or ""
+    photo_box_x, photo_box_y, photo_box_w, photo_box_h = W - margin - 30 * mm, y - 30 * mm, 30 * mm, 30 * mm
+    if photo.startswith("data:image"):
+        try:
+            m = re.match(r"data:image/[^;]+;base64,(.+)", photo)
+            if m:
+                raw = base64.b64decode(m.group(1))
+                img = ImageReader(BytesIO(raw))
+                c.drawImage(img, photo_box_x, photo_box_y, width=photo_box_w, height=photo_box_h, preserveAspectRatio=True, mask='auto')
+        except Exception as _e:
+            logger.debug(f"PDF photo draw skipped: {_e}")
+    # Always draw the frame
+    c.setStrokeColorRGB(0.9, 0.89, 0.84)
+    c.setLineWidth(0.6)
+    c.rect(photo_box_x, photo_box_y, photo_box_w, photo_box_h, stroke=1, fill=0)
+
+    c.setFillColorRGB(0.17, 0.21, 0.19)  # #2C3531
+    c.setFont("Helvetica-Bold", 16)
+    c.drawString(margin, y, user.get("name") or "—")
+    y -= 6 * mm
+    c.setFont("Helvetica", 10)
+    c.setFillColorRGB(0.35, 0.38, 0.36)
+    c.drawString(margin, y, f"Role: {role_resolved.replace('_', ' ').title()}  ·  ID: {user.get('id')}")
+    y -= 5 * mm
+    c.drawString(margin, y, f"Email: {user.get('email') or '—'}  ·  Phone: {user.get('phone') or '—'}")
+    y -= 12 * mm
+
+    def section(title):
+        nonlocal y
+        if y < 40 * mm:
+            c.showPage(); y = H - margin
+        c.setFillColorRGB(0.23, 0.32, 0.29)
+        c.setFont("Helvetica-Bold", 11)
+        c.drawString(margin, y, title)
+        c.setStrokeColorRGB(0.9, 0.89, 0.84)
+        c.line(margin, y - 1.5 * mm, W - margin, y - 1.5 * mm)
+        y -= 6 * mm
+
+    def kv(rows):
+        nonlocal y
+        c.setFont("Helvetica", 10)
+        c.setFillColorRGB(0.17, 0.21, 0.19)
+        for label, value in rows:
+            if y < 25 * mm:
+                c.showPage(); y = H - margin
+            c.setFillColorRGB(0.42, 0.44, 0.42)
+            c.drawString(margin, y, f"{label}:")
+            c.setFillColorRGB(0.17, 0.21, 0.19)
+            c.drawString(margin + 50 * mm, y, str(value) if value not in (None, "") else "—")
+            y -= 5.5 * mm
+
+    section("Personal Information")
+    kv([
+        ("Date of Birth", user.get("dob")),
+        ("Address", user.get("address")),
+        ("Emergency Contact", user.get("emergency_contact")),
+        ("PAN Number", user.get("pan_number")),
+        ("Aadhaar Number", user.get("aadhaar_number")),
+    ])
+
+    section("Employment")
+    kv([
+        ("Joining Date", user.get("joining_date")),
+        ("Role", role_resolved.replace("_", " ").title()),
+        ("District / Area", f"{user.get('district','—')} / {user.get('area','—')}"),
+        ("Reporting Manager ID", user.get("managed_by")),
+        ("Created At", (user.get("created_at") or "")[:10]),
+    ])
+
+    section("Salary & Bank Details")
+    kv([
+        ("Monthly Salary", f"Rs.{user.get('salary', 0):,}"),
+        ("Incentive (%)", f"{user.get('incentive', 0)}%"),
+        ("Bank Account Name", user.get("bank_account_name")),
+        ("Bank Account Number", user.get("bank_account_number")),
+        ("IFSC Code", user.get("bank_ifsc")),
+        ("Bank Name", user.get("bank_name")),
+        ("UPI ID", user.get("upi_id")),
+    ])
+
+    section(f"Attendance ({date.today().isoformat()[:7]})")
+    kv([
+        ("Days Present (this month)", attendance_this_month),
+        ("Annual Leave Balance", leave_balance.get("annual_leave", "—")),
+        ("Sick Leave Balance", leave_balance.get("sick_leave", "—")),
+    ])
+
+    if payroll_history:
+        section("Recent Payroll History (last 6 months)")
+        for p in payroll_history:
+            kv([(f"{p.get('month','')}/{p.get('year','')}", f"Net Rs.{p.get('net_pay', 0):,}  ·  Status: {p.get('status','—')}")])
+
+    # Footer
+    c.setFont("Helvetica-Oblique", 8)
+    c.setFillColorRGB(0.5, 0.52, 0.5)
+    c.drawString(margin, 12 * mm, "Confidential — Celesta Glow CRM. Do not share without HR authorisation.")
+    c.drawRightString(W - margin, 12 * mm, f"Generated by {current_user.get('name','—')} ({current_user.get('role','—')})")
+    c.showPage()
+    c.save()
+    pdf_bytes = buf.getvalue()
+    safe_name = re.sub(r"[^A-Za-z0-9_-]", "_", (user.get("name") or "employee"))
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="employee_profile_{safe_name}_{user_id}.pdf"'},
+    )
 
 # ==================== VIDEOGRAPHER/EDITOR ENDPOINTS ====================
 @api_router.get("/production/my-briefs")

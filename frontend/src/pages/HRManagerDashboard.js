@@ -22,6 +22,7 @@ import GlobalSearch from "../components/GlobalSearch";
 import DocumentTemplatesEditor from "../components/DocumentTemplatesEditor";
 import HrEfficiencyPanel from "../components/HrEfficiencyPanel";
 import DailyReportButton from "../components/DailyReportButton";
+import EmployeeProfileDialog from "../components/EmployeeProfileDialog";
 
 const API = "/api";
 const MONTHS = [{v:"1",l:"Jan"},{v:"2",l:"Feb"},{v:"3",l:"Mar"},{v:"4",l:"Apr"},{v:"5",l:"May"},{v:"6",l:"Jun"},{v:"7",l:"Jul"},{v:"8",l:"Aug"},{v:"9",l:"Sep"},{v:"10",l:"Oct"},{v:"11",l:"Nov"},{v:"12",l:"Dec"}];
@@ -111,7 +112,9 @@ export default function HRManagerDashboard() {
   const [salesManagers, setSalesManagers] = useState([]);
   const [districtManagers, setDistrictManagers] = useState([]);
   const [editingEmp, setEditingEmp] = useState(null);
-  const [empForm, setEmpForm] = useState({name:"",email:"",password:"",role:"telecaller",salary:0,incentive:0,phone:"",district:"",area:"",bank_account_name:"",bank_account_number:"",bank_ifsc:"",bank_name:"",upi_id:"",pan_number:"",aadhaar_number:"",address:"",emergency_contact:"",dob:"",joining_date:"",managed_by:"",managed_by_name:"",managed_by_role:""});
+  const [showProfile, setShowProfile] = useState(false);
+  const [profileEmpId, setProfileEmpId] = useState(null);
+  const [empForm, setEmpForm] = useState({name:"",email:"",password:"",role:"telecaller",salary:0,incentive:0,phone:"",district:"",area:"",bank_account_name:"",bank_account_number:"",bank_ifsc:"",bank_name:"",upi_id:"",pan_number:"",aadhaar_number:"",address:"",emergency_contact:"",dob:"",joining_date:"",profile_image:"",managed_by:"",managed_by_name:"",managed_by_role:""});
   const [empSearch, setEmpSearch] = useState("");
   const [empRoleFilter, setEmpRoleFilter] = useState("all");
 
@@ -266,7 +269,7 @@ export default function HRManagerDashboard() {
       await axios.post(`${API}${path}`, payload);
       toast.success("Employee created. Welcome email sent.");
       setShowAddEmp(false);
-      setEmpForm({name:"",email:"",password:"",role:"telecaller",salary:0,incentive:0,phone:"",district:"",area:"",bank_account_name:"",bank_account_number:"",bank_ifsc:"",bank_name:"",upi_id:"",pan_number:"",aadhaar_number:"",address:"",emergency_contact:"",dob:"",joining_date:""});
+      setEmpForm({name:"",email:"",password:"",role:"telecaller",salary:0,incentive:0,phone:"",district:"",area:"",bank_account_name:"",bank_account_number:"",bank_ifsc:"",bank_name:"",upi_id:"",pan_number:"",aadhaar_number:"",address:"",emergency_contact:"",dob:"",joining_date:"",profile_image:""});
       fetchData();
     } catch (e) { toast.error(e.response?.data?.detail || "Failed"); }
   };
@@ -496,6 +499,7 @@ export default function HRManagerDashboard() {
                     </div>
                     {e.district && <p className="text-[10px] text-[#A66E4E] mt-1">{e.area ? `${e.area}, ` : ""}{e.district}</p>}
                     <div className="flex gap-1 mt-2 flex-wrap">
+                      <Button size="sm" variant="outline" className="rounded-full text-[10px] h-6 px-2 border-[#3B5249] text-[#3B5249] hover:bg-[#3B5249] hover:text-white" onClick={()=>{setProfileEmpId(e.id); setShowProfile(true);}} data-testid={`view-profile-${e.id}`}>Profile</Button>
                       <Button size="sm" variant="outline" className="rounded-full text-[10px] h-6 px-2" onClick={()=>{setSelectedEmp(e);setSalaryForm({salary:e.salary||0,incentive:e.incentive||0});setShowEditSalary(true);}} data-testid={`edit-salary-${e.id}`}><IndianRupee className="w-3 h-3 mr-0.5"/>Salary</Button>
                       <Button size="sm" variant="outline" className="rounded-full text-[10px] h-6 px-2" onClick={()=>{setEditingEmp(e); setEmpForm({name:e.name||"",email:cleanEmail(e.email),password:"",role:e.role||"telecaller",salary:e.salary||0,incentive:e.incentive||0,phone:e.phone||"",district:e.district||"",area:e.area||"",bank_account_name:e.bank_account_name||"",bank_account_number:e.bank_account_number||"",bank_ifsc:e.bank_ifsc||"",bank_name:e.bank_name||"",upi_id:e.upi_id||"",pan_number:e.pan_number||"",aadhaar_number:e.aadhaar_number||"",address:e.address||"",emergency_contact:e.emergency_contact||"",dob:e.dob||"",joining_date:e.joining_date||"",managed_by:e.managed_by||"",managed_by_name:e.managed_by_name||"",managed_by_role:e.managed_by_role||""}); setShowEditEmp(true);}} data-testid={`edit-emp-${e.id}`}>Edit</Button>
                       <Button size="sm" variant="outline" className="rounded-full text-[10px] h-6 px-2 text-red-600 border-red-200 hover:bg-red-50" onClick={()=>handleDeleteEmp(e)} data-testid={`delete-emp-${e.id}`}>Delete</Button>
@@ -1351,6 +1355,26 @@ export default function HRManagerDashboard() {
       {/* ADD EMPLOYEE DIALOG */}
       <Dialog open={showAddEmp} onOpenChange={setShowAddEmp}><DialogContent className="rounded-2xl max-h-[85vh] overflow-y-auto" data-testid="add-emp-dialog"><DialogHeader><DialogTitle className="font-heading">Add Employee</DialogTitle></DialogHeader>
         <div className="space-y-2">
+          {/* Photo upload */}
+          <div className="flex items-center gap-3 p-3 rounded-xl bg-[#F9F8F6] border border-[#E5E3DB]">
+            <div className="relative">
+              {empForm.profile_image ? (
+                <img src={empForm.profile_image} alt="preview" className="w-16 h-16 rounded-xl object-cover border border-[#E5E3DB]" data-testid="emp-photo-preview" />
+              ) : (
+                <div className="w-16 h-16 rounded-xl bg-[#3B5249] text-[#F4ECD2] flex items-center justify-center text-lg font-bold border border-[#E5E3DB]" data-testid="emp-photo-placeholder">
+                  {(empForm.name || "?").split(" ").map(s=>s[0]).slice(0,2).join("").toUpperCase()}
+                </div>
+              )}
+            </div>
+            <div className="flex-1">
+              <Label className="text-[10px] uppercase tracking-wider text-[#3B5249] font-semibold">Employee Photo (optional)</Label>
+              <p className="text-[10px] text-[#59615D] mt-0.5">JPG/PNG, max 800KB. Will be embedded in profile PDFs.</p>
+              <div className="flex gap-1 mt-1">
+                <Input type="file" accept="image/*" onChange={e=>{const f=e.target.files?.[0]; if(!f) return; if(f.size>800000){toast.error("Max 800KB"); e.target.value=""; return;} const r=new FileReader(); r.onload=ev=>setEmpForm(s=>({...s,profile_image:ev.target.result})); r.readAsDataURL(f);}} className="rounded-xl text-xs h-7" data-testid="emp-photo-input"/>
+                {empForm.profile_image && <Button type="button" size="sm" variant="outline" className="rounded-full h-7 text-[10px]" onClick={()=>setEmpForm(s=>({...s,profile_image:""}))} data-testid="emp-photo-clear">Clear</Button>}
+              </div>
+            </div>
+          </div>
           <div className="grid grid-cols-2 gap-2">
             <Input placeholder="Full Name *" value={empForm.name} onChange={e=>setEmpForm(f=>({...f,name:e.target.value}))} className="rounded-xl" data-testid="emp-name-input"/>
             <Input placeholder="Email (optional)" value={empForm.email} onChange={e=>setEmpForm(f=>({...f,email:e.target.value}))} className="rounded-xl" data-testid="emp-email-input"/>
@@ -1517,6 +1541,13 @@ export default function HRManagerDashboard() {
           })()}
         </DialogContent>
       </Dialog>
+
+      {/* Employee Profile Dialog (View All Details + Photo + PDF Download) */}
+      <EmployeeProfileDialog
+        open={showProfile}
+        onOpenChange={(o)=>{setShowProfile(o); if(!o) setProfileEmpId(null);}}
+        employeeId={profileEmpId}
+      />
     </div>
   );
 }

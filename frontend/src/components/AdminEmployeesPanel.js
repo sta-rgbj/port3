@@ -3,8 +3,9 @@ import axios from "axios";
 import { toast } from "sonner";
 import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
-import { Users, ChevronRight } from "lucide-react";
+import { Users, ChevronRight, IdCard } from "lucide-react";
 import EmployeeDetailDrawer from "./EmployeeDetailDrawer";
+import EmployeeProfileDialog from "./EmployeeProfileDialog";
 
 const API = "/api";
 
@@ -28,6 +29,7 @@ export default function AdminEmployeesPanel() {
   const [search, setSearch] = useState("");
   const [roleFilter, setRoleFilter] = useState("all");
   const [selected, setSelected] = useState(null);
+  const [profileId, setProfileId] = useState(null);
 
   useEffect(() => {
     axios.get(`${API}/admin/employees`)
@@ -63,32 +65,49 @@ export default function AdminEmployeesPanel() {
             <p className="font-heading text-xs text-[#59615D] uppercase tracking-wider mb-2 px-1">{role.replace(/_/g, " ")} ({items.length})</p>
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
               {items.map(e => (
-                <button key={e.id} onClick={() => setSelected(e.id)}
-                  className="text-left bg-white rounded-xl border border-[#E5E3DB] p-3 hover:shadow-md hover:border-[#3B5249] transition group"
-                  data-testid={`emp-card-${e.id}`}>
-                  <div className="flex items-center justify-between">
-                    <div className="flex items-center gap-2 min-w-0 flex-1">
-                      <div className="w-9 h-9 rounded-full bg-gradient-to-br from-[#3B5249] to-[#A66E4E] flex items-center justify-center text-white font-heading text-sm flex-shrink-0">
-                        {(e.name || "?").slice(0, 1).toUpperCase()}
+                <div key={e.id} className="bg-white rounded-xl border border-[#E5E3DB] p-3 hover:shadow-md hover:border-[#3B5249] transition group" data-testid={`emp-card-${e.id}`}>
+                  <button onClick={() => setSelected(e.id)} className="text-left w-full">
+                    <div className="flex items-center justify-between">
+                      <div className="flex items-center gap-2 min-w-0 flex-1">
+                        {e.profile_image ? (
+                          <img src={e.profile_image} alt={e.name} className="w-9 h-9 rounded-full object-cover border border-[#E5E3DB] flex-shrink-0" />
+                        ) : (
+                          <div className="w-9 h-9 rounded-full bg-gradient-to-br from-[#3B5249] to-[#A66E4E] flex items-center justify-center text-white font-heading text-sm flex-shrink-0">
+                            {(e.name || "?").slice(0, 1).toUpperCase()}
+                          </div>
+                        )}
+                        <div className="min-w-0 flex-1">
+                          <p className="font-medium text-sm truncate">{e.name}</p>
+                          <p className="text-[10px] text-[#59615D] truncate">{e.phone || e.email}</p>
+                        </div>
                       </div>
-                      <div className="min-w-0 flex-1">
-                        <p className="font-medium text-sm truncate">{e.name}</p>
-                        <p className="text-[10px] text-[#59615D] truncate">{e.phone || e.email}</p>
-                      </div>
+                      <ChevronRight className="w-4 h-4 text-[#59615D] group-hover:text-[#3B5249] group-hover:translate-x-1 transition" />
                     </div>
-                    <ChevronRight className="w-4 h-4 text-[#59615D] group-hover:text-[#3B5249] group-hover:translate-x-1 transition" />
-                  </div>
-                  <div className="mt-2 flex items-center gap-2">
-                    <span className={`text-[9px] px-2 py-0.5 rounded-full ${ROLE_BADGES[e.role] || "bg-gray-100 text-gray-800"}`}>{e.role.replace(/_/g, " ")}</span>
-                    {e.salary > 0 && <span className="text-[10px] text-[#59615D]">Rs.{e.salary.toLocaleString()}/mo</span>}
-                  </div>
-                </button>
+                    <div className="mt-2 flex items-center gap-2 flex-wrap">
+                      <span className={`text-[9px] px-2 py-0.5 rounded-full ${ROLE_BADGES[e.role] || "bg-gray-100 text-gray-800"}`}>{e.role.replace(/_/g, " ")}</span>
+                      {e.salary > 0 && <span className="text-[10px] text-[#59615D]">Rs.{e.salary.toLocaleString()}/mo</span>}
+                    </div>
+                  </button>
+                  <Button
+                    size="sm" variant="outline"
+                    onClick={(ev) => { ev.stopPropagation(); setProfileId(e.id); }}
+                    className="rounded-full mt-2 w-full text-[10px] h-6 border-[#3B5249] text-[#3B5249] hover:bg-[#3B5249] hover:text-white"
+                    data-testid={`view-profile-${e.id}`}
+                  >
+                    <IdCard className="w-3 h-3 mr-1" />Full Profile & PDF
+                  </Button>
+                </div>
               ))}
             </div>
           </div>
         ))
       )}
       {selected && <EmployeeDetailDrawer employeeId={selected} onClose={() => setSelected(null)} />}
+      <EmployeeProfileDialog
+        open={!!profileId}
+        onOpenChange={(o) => { if (!o) setProfileId(null); }}
+        employeeId={profileId}
+      />
     </div>
   );
 }
